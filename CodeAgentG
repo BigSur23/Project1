@@ -1,0 +1,377 @@
+
+
+
+
+
+Multimodal RAG + Domain-Adaptive QLoRA
+Complete Development Process & System Workflow
+
+
+
+
+10
+Pipeline Steps
+3
+Major Phases
+2
+Workflows Covered
+8
+Tool Categories
+
+```
+Role & Context:
+You are an AI architecture advisor working with a big tech company. A team of 8–10 software engineers owns multiple code repositories built over many years, along with extensive team-specific documentation including: SOPs, Wikis, Word documents, high-level and low-level design docs, architectural diagrams, service behavior descriptions, and shared libraries/pipelines/packages.
+
+
+The Core Problem:
+The team wants to automate complex coding tasks — feature requests, migrations, dependency changes, refactors — using AI, so that engineers can simply prompt: "Implement this feature in this repo" and the AI handles it accurately.
+
+
+The Current AI tool fails though capable of reading internal files and resources because :
+The entire codebase and documentation exceed the 200k token context window
+
+
+Pasting large files or repo links exhausts tokens within 2–3 build iterations
+
+
+The model begins hallucinating after context is saturated
+
+
+Complex changes span multiple repos, pipelines, and design docs simultaneously
+
+
+The model has no prior knowledge of team-specific code patterns, conventions, or architecture
+
+
+Constraints & Available Resources (Everything is Open Game ):
+
+
+Your Task — Provide Top 3 Recommended Approaches, each covering:
+
+
+Goal:
+Achieve team-specific, high-accuracy AI-driven code changes — not company-wide, but scoped precisely to this 8–10 person team's repos, conventions, and documentation — so engineers spend minimal effort on implementation and the AI handles the heavy lifting end-to-end and possibly everything end-to-end.
+
+```
+What This Document Covers
+This document is split into three interconnected parts. Part A describes the full development process — the sequence of engineering work that takes you from raw internal documents to trained, versioned adapters running in production. Part B shows the runtime system workflow — what actually happens when a developer submits a prompt at inference time, from routing through retrieval, generation, sandboxed validation, and deployment. Part C provides an annotated step-by-step reference for each of the ten pipeline steps, including the tools, decisions, and outputs at each stage.
+
+Technology Stack at a Glance
+Layer
+Technology
+Purpose
+Security Scan
+TruffleHog / AWS Macie
+Secret & PII detection before any data enters the pipeline
+Code Parsing
+tree-sitter (AST)
+Function/class-level chunking that preserves semantic context
+Image Understanding
+GPT-4o / QwenVL (VLM)
+Converts diagrams & screenshots into rich text descriptions
+Vector Database
+Weaviate / Pinecone / Qdrant
+Stores hybrid BM25 + dense embeddings with metadata
+Re-ranking
+Cohere Rerank / cross-encoder
+Scores and re-orders retrieved chunks before generation
+Fine-tuning
+QLoRA (4-bit NF4, HuggingFace PEFT)
+Trains domain adapters on AWS GPU with low VRAM footprint
+Experiment Tracking
+MLflow / Weights & Biases
+Versions adapters with commit SHA, hyperparams, eval metrics
+Model Serving
+vLLM Multi-LoRA
+Serves one base model + N adapters with LRU warm cache
+Routing
+Fast semantic classifier (LLM or sklearn)
+Maps prompt + RAG context to the correct domain adapter
+Sandboxing
+Ephemeral containers (Docker/Firecracker)
+Isolated execution of generated patches — network-constrained
+CI / PR
+GitHub Actions + branch policies
+Test runner, PR creation, diff + rationale attachment
+Monitoring
+Prometheus + Grafana / Datadog
+Tracks retrieval precision, pass@k, latency, cost per call
+
+Part A — Development Process
+The development process is the one-time (and periodically repeated) engineering work that builds and maintains the pipeline. It is organised into three phases: Data & Security, Training, and Serving Infrastructure. Each phase has a clear owner, set of tasks, and a defined output that gates entry to the next phase.
+
+PHASE
+1
+Data & Security Phase
+Ingest, clean, chunk, and index all source material — with zero secrets exposure
+
+
+🔐  Secrets & PII Scan
+Run TruffleHog across the full code repository and all document stores. Redact API keys, credentials, tokens, and personal data before any content is processed downstream.
+Security Eng.
+
+
+🌳  AST Code Chunking
+Parse every code file with tree-sitter. Chunk at function and class boundaries. Attach metadata per chunk: file path, commit hash, function name, language, line range, embedding model version.
+ML Eng.
+
+
+🖼️  VLM Image Description
+For every image in SOPs, Wikis, design docs, and Google Docs, call a Vision-Language Model to produce a rich text description. Store the image-text pair together under a single index entry.
+ML Eng.
+
+
+🗄️  Hybrid Index Population
+Embed all chunks using a locked embedding model. Store both BM25 (keyword) and dense vectors per chunk in the vector DB. Record the embedding model name and version in each entry — this cannot change without a full re-index.
+Data Eng.
+
+
+🔗  Git Hook: Incremental Updates
+Install a post-commit hook. On each push, compute a hash diff, re-chunk only changed files, upsert updated vectors, and delete vectors for removed files. Full re-indexing is never triggered by normal commits.
+DevOps
+
+
+✅  Phase 1 Output
+A clean, secrets-free, incrementally maintained hybrid vector index — covering code (at function level), documents, and image-text pairs — ready for retrieval and training data generation.
+
+
+PHASE
+2
+Training Phase
+Build JSONL datasets, fine-tune domain adapters, version and store the results
+
+
+📦  JSONL Dataset Construction
+Query the vector DB to extract training pairs grouped by domain and task: bugfixer, unit-test-generator, code-style-per-language, api-integrator, docs-generator. Include failing-test → fix → test-command triples so adapters learn to verify their own output.
+ML Eng.
+
+
+🏋️  QLoRA Fine-Tuning on AWS GPU
+Train each domain adapter using QLoRA with 4-bit NF4 quantisation, double quantisation enabled, and rank 16–64 tuned per task complexity. Monitor GPU VRAM utilisation. Run eval set after each epoch.
+ML Eng.
+
+
+📊  Evaluation & Acceptance
+Evaluate each adapter on a held-out synthetic bug-report dataset. Accept only if pass@k and unit-test pass rate meet the defined threshold. Reject and retrain with adjusted hyperparameters otherwise.
+ML Eng. / QA
+
+
+🏷️  Version, Tag & Push to S3
+Tag the accepted adapter with: semantic version, source dataset commit SHA, training hyperparameters, and eval metrics. Log the full run in MLflow or W&B. Push versioned weights to S3. Never overwrite a previous adapter version.
+MLOps
+
+
+✅  Phase 2 Output
+A set of versioned, evaluated domain adapters stored in S3 with full provenance — dataset SHA, hyperparameters, eval scores — and logged in the experiment tracker. Each adapter can be rolled back independently.
+
+
+PHASE
+3
+Serving Infrastructure Phase
+Deploy the base model, warm adapters, train the router, configure CI sandbox
+
+
+🚀  vLLM Multi-LoRA Deployment
+Deploy one base model instance with vLLM. Configure max_cpu_loras for LRU adapter caching. Pre-warm the most-used adapters at startup by sending a single-token warm-up request per adapter. Enable dynamic load/unload via the vLLM runtime API.
+MLOps / DevOps
+
+
+⚡  KV-Cache Eviction Guard
+Monitor for the vLLM KV-cache/LoRA dependency conflict: when an adapter is evicted from GPU memory, its KV cache entries become invalid. Configure cache size and eviction policy to keep critical adapters warm. Alert on unexpected cache miss spikes.
+MLOps
+
+
+🧭  Router Classifier Training
+Collect 200+ real developer prompts labelled with correct adapter names. Train a fast semantic classifier on prompt + top-k RAG context → adapter name. Evaluate on a held-out prompt set. Deploy the router as a lightweight sidecar service.
+ML Eng.
+
+
+🧪  CI Sandbox Configuration
+Set up ephemeral container runner (Docker or Firecracker VM) with resource and network constraints. Configure GitHub Actions workflow: apply patch → static analysis → unit tests → integration tests → pass/fail verdict. Define PR template with diff, test results, and retrieved context fields.
+DevOps / Platform
+
+
+📈  Monitoring & Alerting Setup
+Instrument retrieval precision@k, router accuracy, patch pass-rate (pass@k), p95 latency, and cost per request. Set up dashboards in Grafana or Datadog. Define alert thresholds and weekly review cadence.
+Platform Eng.
+
+
+✅  Phase 3 Output
+A live serving stack: one vLLM instance with warm adapter pool, a deployed semantic router, a CI sandbox pipeline, and a monitoring dashboard. The system is now ready to accept developer prompts.
+
+Part B — Runtime System Workflow
+This section shows exactly what happens when a developer submits a prompt — for example, "fix the login timeout bug." Every node in the flow below maps to a specific technical component in the stack.
+
+👤  Developer Submits Prompt
+e.g. "fix the login timeout bug" via CLI, IDE plugin, or web UI
+
+▼
+🔍  Hybrid Retrieval: BM25 + Dense Search
+Top-k chunks retrieved from the vector DB — code, docs, image-text pairs
+
+▼
+↕️  Cross-Encoder Re-ranking
+Retrieved chunks re-scored by relevance to the exact prompt; best N kept
+
+▼
+◆  DECISION: Is this a repo-level query or a focused function query?
+YES → Pass full file context to long-context model (RAG bypassed)     |     NO → Continue with top-k RAG chunks
+
+▼
+🧭  Semantic Router Classifier
+Prompt + top-k context → adapter name prediction (or 'no adapter' / 'ensemble')
+
+▼
+◆  DECISION: Is the selected adapter warm in GPU cache?
+YES → Serve immediately from warm cache     |     NO → Load adapter from CPU cache or S3; fall back to base model while loading
+
+▼
+🤖  Base Model + Domain Adapter (vLLM)
+Generates candidate code patch + associated test commands
+
+▼
+🌿  Apply Patch to Ephemeral Sandbox Branch
+Isolated git branch — no write access to main or production
+
+▼
+🔎  Static Analysis
+Linters, type checkers, SAST scanner
+
+
+🧪  Automated Test Suite
+Unit + integration tests in network-isolated container
+
+▼
+◆  DECISION: Do all tests pass?
+YES → Create Pull Request with diff, test results, retrieved context, adapter version     |     NO → Return failure report to developer with error details — no PR created
+
+▼
+👨‍💻  Developer Reviews & Approves PR
+Reviews diff, test evidence, and model rationale before approving
+
+▼
+🚢  Canary Deployment
+Merged change rolls out to 5% of traffic first; full rollout only after health check passes
+
+▼
+📊  Metrics Logged & Monitored
+Retrieval precision, router accuracy, pass@k, latency, cost — all recorded for weekly review
+
+
+🔄  Feedback Loop — When to Refresh vs. Retrain
+Weekly metrics review drives one of two actions: (1) If retrieval quality drops — trigger an incremental RAG refresh via the git hook diff mechanism. Cost: $0.001–$0.01 per document. (2) If adapter quality drops and the domain has changed significantly — schedule a retraining run on AWS GPU. Cost: $50K–$200K for a 70B model. Never retrain without metrics justifying it.
+
+Part C — Step-by-Step Reference
+Each step below gives the key inputs, actions, tools, outputs, and owner for that stage of the pipeline. Steps 1–4 are development-time. Steps 5–6 are training-time. Steps 7–10 are runtime and operational.
+
+1
+
+
+Secrets & PII Scan
+Run TruffleHog across all repos and document stores. Redact all secrets, API keys, and PII. Nothing proceeds until this passes. Input: raw docs + repo. Output: clean, redacted source corpus.
+Tools: TruffleHog (open source), AWS Macie, regex scanners
+Owner: Security Engineering
+Gate: Pipeline is blocked if any secret is found and not redacted
+
+
+2
+
+
+AST Code Chunking + VLM Image Descriptions
+Parse code with tree-sitter at function/class level. Run a VLM (GPT-4o or QwenVL) on every image to produce text descriptions stored alongside the image. Attach metadata to every chunk: file path, commit hash, language, function name, line range, embedding model name and version.
+Tools: tree-sitter, code-chunk library, GPT-4o / QwenVL
+Owner: ML Engineering
+Critical rule: Lock the embedding model version. Changing it requires a full re-index.
+
+
+3
+
+
+Hybrid BM25 + Dense Indexing + Re-ranking
+Embed all chunks with both BM25 and a dense encoder. Populate the vector DB. At query time, combine BM25 and dense results through a cross-encoder re-ranker (Cohere Rerank or a local cross-encoder). Decide per query type whether to use RAG or pass full file context to a long-context model.
+Tools: Weaviate / Pinecone / Qdrant, Cohere Rerank
+Owner: Data Engineering + ML Engineering
+Why hybrid: Function and variable names are retrieved more accurately by BM25 than by dense embeddings alone
+
+
+4
+
+
+Incremental Git Hook Updates
+A post-commit git hook runs on every push. It computes a hash diff of changed files, re-chunks only those files with tree-sitter, upserts new vectors into the DB, and deletes vectors for removed files. The full repo is never re-indexed from a normal commit.
+Tools: git hooks, custom diff script, vector DB upsert API
+Owner: DevOps / Data Engineering
+Benefit: Keeps RAG fresh without the cost of full re-indexing
+
+
+5
+
+
+JSONL Dataset Construction — Domain/Task Adapters
+Generate fine-tuning datasets per domain and task. Types: bugfixer, unit-test-generator, code-style (per language), api-integrator, docs-generator. Include failing-test → fix → test-command triples. Never per-developer adapters — they hurt generalisation and multiply serving costs.
+Owner: ML Engineering
+Dataset quality gate: Each domain dataset reviewed for label accuracy before training begins
+Training signal: Include test commands so adapters learn to verify, not just generate
+
+
+6
+
+
+QLoRA Training + Versioning
+Fine-tune each adapter with QLoRA: 4-bit NF4, double quantisation, rank 16–64. Run eval after each epoch. Accept only adapters meeting pass@k and unit-test thresholds. Tag accepted adapters with semantic version + dataset commit SHA + hyperparameters. Log in MLflow/W&B. Push to S3 — never overwrite prior versions.
+Tools: HuggingFace PEFT, bitsandbytes, AWS GPU, MLflow / W&B
+Owner: ML Engineering + MLOps
+Rollback: Any adapter version can be re-deployed instantly from S3 via the serving stack
+
+
+7
+
+
+vLLM Multi-LoRA Serving + KV-Cache Guard
+One base model instance. All adapters in LRU cache via max_cpu_loras. Pre-warm critical adapters at startup. Load/unload cold adapters at runtime — no restart needed. Monitor for KV-cache/LoRA eviction conflict: evicting an adapter invalidates its KV cache entries (up to 48.1% measured). Alert on cache miss spikes and pre-warm accordingly.
+Tools: vLLM (multi-LoRA mode), Prometheus, Grafana
+Owner: MLOps / Platform Engineering
+Benchmark target: Adapter warm-swap under 500ms; cold-load fallback to base model in < 2s
+
+
+8
+
+
+Semantic Router Classifier
+A fast classifier takes the developer prompt + top-k retrieved context and predicts the best adapter, 'no adapter', or 'ensemble N adapters'. Trained on 200+ real prompts labelled with correct adapter names. Falls back to the base model while a cold adapter loads asynchronously.
+Tools: sklearn classifier or tiny LLM, deployed as a sidecar service
+Owner: ML Engineering
+Never string-matching: 'auth', 'login', 'signin', 'jwt', 'session' all map to the same adapter
+
+
+9
+
+
+Sandbox → CI Tests → PR → Human Approval → Canary
+Generated patch → ephemeral branch → static analysis + unit/integration tests in isolated container → if tests pass, create PR with diff, test results, retrieved context, adapter version → developer approves → canary deploy to 5% traffic → full rollout only after health check passes. All executions are logged. Easy rollback at every stage.
+Tools: Docker / Firecracker, GitHub Actions, branch protection rules
+Owner: DevOps / Platform Engineering
+Hard rule: Auto-push to production is never permitted under any condition
+
+
+10
+
+
+Monitor, Alert, and Decide: Refresh vs. Retrain
+Continuous tracking of retrieval precision@k, router accuracy, patch pass-rate (pass@k), p95 latency, and cost per call. Weekly review decides: RAG refresh ($0.001–$0.01/doc) or adapter retrain ($50K–$200K for 70B). Metrics must justify the decision — never retrain by schedule.
+Tools: Prometheus + Grafana, or Datadog
+Owner: ML Engineering + Platform Engineering
+Retrain trigger: Quality drop sustained over 2 consecutive weekly reviews, not a one-off spike
+
+
+
+
+
+Priority order for first implementation: Steps 1 → 7 → 8 → 9. These four carry the highest production risk.
+
+Sources: S-LoRA (LMSYS), cAST arXiv 2025, FastLibra arXiv 2025, vLLM Docs, Microsoft ISE Blog, NVIDIA NeMo, Morphik 2025, 
+
+
+
+
+
